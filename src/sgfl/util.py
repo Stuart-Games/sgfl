@@ -8,7 +8,6 @@ import sys
 import shutil
 import time
 import dotenv
-import requests
 import typer
 from importlib.metadata import version as _pkgVersion, PackageNotFoundError
 from typing import Optional, Union
@@ -146,6 +145,8 @@ def _toolDiagnosticsForTask(taskName: Optional[str], pullEnabled: bool) -> list[
         pass  # deliberately needs no external tool
     elif taskName in ("publish", "build"):
         requiredTools.append("rojo")
+    elif taskName in ("build --local", "headless", "test"):
+        requiredTools.extend(["rojo", "lune"])
     elif taskName == "init":
         requiredTools.extend(["rokit"])
     elif taskName == "update":
@@ -546,6 +547,8 @@ def _writeUpdateCache(data: dict) -> None:
 
 
 def _fetchLatestVersion() -> Optional[str]:
+    import requests
+
     try:
         res = requests.get(UPDATE_PYPROJECT_URL, timeout=UPDATE_HTTP_TIMEOUT_SECONDS)
     except requests.RequestException:
@@ -625,17 +628,20 @@ def _ensureGitignoreLine(line: str) -> None:
         if existing and not existing.endswith("\n"):
             f.write("\n")
         f.write(line + "\n")
-    announceStep(f"Added {line} to .gitignore (sgfl rewrites that file on every command).")
+    announceStep(f"Added {line} to .gitignore for SGFL's generated rules.")
 
 
 def syncClaudeConventions() -> bool:
     """Write the packaged conventions into the project's .claude/rules when they differ.
 
-    Runs only inside an sgfl project (assets.json present). Best-effort and
-    silent: never raises, returns True only when written.
+    Runs only inside an sgfl project (assets.json present). Returns True
+    only when written. Leave linked rules and ignore files alone.
     """
     try:
         if not os.path.exists(getFileURI("assets.json")):
+            return False
+        if any(Path(p).is_symlink() for p in (".gitignore", ".claude", ".claude/rules", RULES_GITIGNORE_LINE)):
+            warn("Skipped Claude Code conventions because a project rules or ignore path is a symlink.")
             return False
         with open(getAbsoluteFileURI(f"misc/{CONVENTIONS_FILE_NAME}"), "rb") as f:
             packaged = f.read()
@@ -653,7 +659,8 @@ def syncClaudeConventions() -> bool:
         with open(target, "wb") as f:
             f.write(packaged)
         return True
-    except OSError:
+    except (OSError, UnicodeError) as err:
+        warn(f"Could not refresh Claude Code conventions. {err}")
         return False
 
 

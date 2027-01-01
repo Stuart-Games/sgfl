@@ -1,6 +1,24 @@
 # sgfl — Stuart Games Roblox workflow
 
-sgfl keeps a whole Roblox game in git — scripts, map, UI, models, settings — and gives you two commands to work on it:
+sgfl keeps a whole Roblox game in git, including scripts, maps, UI, models and settings.
+
+For [local development and agent tests](docs/local-development.md), run these commands from the game checkout with Rojo installed. SGFL automatically provisions a checksum-verified Lune release. Local builds need no Roblox API keys.
+
+**Start with `sgfl inspect --json`** to see the project's tests, target IDs, aliases and exact commands. `sgfl init` and `sgfl start` keep the SGFL section of `AGENTS.md` and Claude Code rules current automatically. Use `sgfl agents` to refresh them without publishing. [Project MCP setup](docs/local-development.md#agent-discovery-and-mcp) is optional.
+
+Agents share your checkout and leave the running Rojo server alone. They use `sgfl inspect` or MCP `inspect_project` to check the serving directory, Git status and [overlapping edits](docs/local-development.md#agent-workflow). Each agent tests its own disposable snapshot of the current files.
+
+| Command | Result |
+|---|---|
+| `sgfl build --local` | Build a development copy at `dist/local.rbxl` |
+| `sgfl test` | Open a disposable Studio Play session, run the project check and close it |
+| `sgfl test --profile shop --target Compass --json` | Check one item in the [sample project](examples/local) |
+| `sgfl test --profile shop --all` | Check each configured target in its own disposable session |
+| `sgfl headless --play --owner physics --json` | Keep an isolated session open and return its Studio MCP ID |
+| `sgfl sessions` | List SGFL sessions, owners, Git revisions and build hashes |
+| `sgfl stop <id>` | Close a local session you created |
+
+For the cloud-backed Studio workflow, use these commands.
 
 - **`sgfl start`** builds the game from the repo, publishes it to your dev place, and opens Roblox Studio and your code editor with live script sync.
 - **`sgfl save`** writes what you changed in Studio back into the repo, as files you can diff and commit.
@@ -149,7 +167,7 @@ In an empty directory:
 sgfl init
 ```
 
-It asks for a name, `PLACE_ID` and `UNIVERSE_ID`, then scaffolds `src/`, `assets.json`, `default.project.json`, `.env`, a `CLAUDE.md` stub, and a Rokit toolchain with Rojo. Every sgfl command run in a project also writes the shared Claude Code conventions to `.claude/rules/sgfl-conventions.md` (gitignored), which Claude Code loads automatically. Then set up git and LFS before your first commit:
+It asks for a name, `PLACE_ID` and `UNIVERSE_ID`, then scaffolds `src/`, `assets.json`, `default.project.json`, `.env`, `AGENTS.md`, a `CLAUDE.md` stub, Claude Code rules and a Rokit toolchain with Rojo. Then set up Git and LFS before your first commit.
 
 ```bash
 git init && git lfs track "*.rbxm" && git add .gitattributes
@@ -202,11 +220,16 @@ Add `-d` for full diagnostics on any failure: `sgfl -d start`.
 | `sgfl start [env] [-p] [--port N]` | Build, publish to the dev place, open Studio + editor, `rojo serve` |
 | `sgfl save [env]` | Write the place's current state into the repo |
 | `sgfl init` | Scaffold a new project |
+| `sgfl inspect --json` | Discover runnable tests and commands |
+| `sgfl agents [--codex]` | Refresh AGENTS.md and Claude Code rules, optionally register the project MCP server |
+| `sgfl mcp [--project PATH]` | Serve local SGFL tools over stdio |
 | `sgfl auth login` / `auth status` | Manage your keys (`~/.sgfl/credentials`) |
 | `sgfl config list` / `set` / `unset` | Manage your preferences (`~/.sgfl/config`) |
 | `sgfl update` | Upgrade sgfl |
 | `sgfl publish <env>` | Build and publish to every place in `.env.<env>` |
-| `sgfl build` / `upload` / `preflight` | The CI pieces of `publish` |
+| `sgfl build --local` / `headless` / `test` | Build or test local development snapshots |
+| `sgfl sessions` / `stop <id>` | Inspect or close SGFL's disposable sessions |
+| `sgfl build <env>` / `upload` / `preflight` | The CI pieces of `publish`. Cloud builds create Saved versions. |
 | `sgfl migrate` | One-time conversion of a pre-2.0 project |
 
 `sgfl <command> --help` lists every flag.

@@ -10,5 +10,5 @@ sourcemap.json
 /sourcemap.json
 .env
 
-# Claude Code conventions written by sgfl on every command
+# Claude Code conventions managed by SGFL
 .claude/rules/sgfl-conventions.md
