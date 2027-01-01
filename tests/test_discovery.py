@@ -90,6 +90,27 @@ def test_start_warns_and_preserves_unsafe_guides(start, content):
     assert path.read_bytes() == content
 
 
+def test_help_groups_local_tools_without_changing_command_names():
+    result = CliRunner().invoke(app, ["--help"], terminal_width=110)
+    assert result.exit_code == 0, result.output
+    common, testing = result.stdout.split("Local testing")
+    testing, agents_panel = testing.split("Agent tools")
+    assert all(name in common for name in ("start", "save", "build", "publish"))
+    assert all(name in testing for name in ("test", "headless", "sessions", "stop"))
+    assert all(name in agents_panel for name in ("inspect", "claim", "agents", "mcp"))
+
+
+def test_example_has_runnable_checks_and_targets(monkeypatch):
+    monkeypatch.chdir(Path(__file__).resolve().parents[1] / "examples" / "local")
+    config = local.readConfig(None)
+    assert Path(config["test"]).is_file()
+    assert Path(config["profiles"]["shop"]["clientTest"]).is_file()
+    assert discovery.select(config, "shop", None, allTargets=True) == ["Compass", "Lantern"]
+    result = CliRunner().invoke(app, ["inspect", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [t["mode"] for t in json.loads(result.stdout)["tests"]] == ["Server", "Client", "Client"]
+
+
 def test_inventory_is_read_only_and_dynamic(harbour, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["/bin/sgfl@preview"])
     result = CliRunner().invoke(app, ["inspect", "--json"])

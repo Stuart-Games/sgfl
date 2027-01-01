@@ -193,6 +193,26 @@ def test_real_apply_with_postapply_refs_and_failure_preserves_previous_build(rea
     assert Path("Place.rbxl").read_bytes() == b"do not touch"
 
 
+@pytest.mark.parametrize("engine_owned", [True, False])
+def test_local_apply_respects_default_player_module_ownership(realTools, engine_owned):
+    # A saved entry from before 2.15.1 may contain the engine's injected copy.
+    settings = Path("assets.json")
+    table = json.loads(settings.read_text())
+    table["StarterPlayer"] = {"robloxPath": "StarterPlayer", "folder": "assets"}
+    settings.write_text(json.dumps(table))
+    flag = str(engine_owned).lower()
+    Path("assets/StarterPlayer.sgfl").write_bytes(
+        f"[.] StarterPlayer\nCreateDefaultPlayerModule = {flag}\n\n[PlayerModule] ModuleScript\n".encode()
+    )
+    Path("postapply.luau").write_text(f"""
+        return function(root)
+            local module = root:GetService("StarterPlayer"):FindFirstChild("PlayerModule")
+            assert((module == nil) == {flag}, "incorrect PlayerModule ownership")
+        end
+    """)
+    assert local.buildLocal(Path("out.rbxl"), {}, failOnWarn=True)["entries"] == 3
+
+
 def test_lune_fallbacks_write_verified_properties_and_reject_unrecognised_values(realTools):
     settings = Path("assets.json")
     table = json.loads(settings.read_text())
