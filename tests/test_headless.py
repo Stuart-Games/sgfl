@@ -82,9 +82,8 @@ def client(isolatedCwd, monkeypatch):
     return proxy
 
 
-def test_multiple_agents_and_cloud_artifact_isolation(client):
-    runner = CliRunner()
-    result = runner.invoke(app, ["headless", "--play", "--owner", "pilot", "--json"])
+def test_multiple_agents_and_cloud_artifact_isolation(client, jsonRunner):
+    result = jsonRunner.invoke(app, ["headless", "--play", "--owner", "pilot", "--json"])
     assert result.exit_code == 0, result.output
     first = json.loads(result.stdout)
     assert first["mode"] == "Play" and first["owner"] == "pilot"
@@ -98,9 +97,9 @@ def test_multiple_agents_and_cloud_artifact_isolation(client):
     assert second["file"] != first["file"]
     Path(second["file"]).write_bytes(b"implicit Studio save")
     assert original.read_bytes() == b"<roblox!release"
-    records = json.loads(runner.invoke(app, ["sessions", "--json"]).stdout)
+    records = json.loads(jsonRunner.invoke(app, ["sessions", "--json"]).stdout)
     assert {s["studio_id"] for s in records} == {"new1", "new2"}
-    assert runner.invoke(app, ["stop", second["id"]]).exit_code == 0
+    assert jsonRunner.invoke(app, ["stop", second["id"]]).exit_code == 0
     assert client.instances["new1"]["mode"] == "Play"
     assert not Path(second["file"]).exists()
     headless.stop(client, first["id"])
@@ -218,22 +217,21 @@ def test_profile_prepares_only_disposable_edit_then_checks_play_client(client):
     assert headless.sessions(client) == []
 
 
-def test_json_results_include_canonical_target_for_each_isolated_session(client):
+def test_json_results_include_canonical_target_for_each_isolated_session(client, jsonRunner):
     Path("prepare.luau").write_text("return true")
     Path("server.luau").write_text("return sgfl.target")
     Path("sgfl.local.json").write_text(json.dumps({"profiles": {
         "load": {"prepare": "prepare.luau", "serverTest": "server.luau",
                  "targets": ["Small", "Large"], "aliases": {"big": "Large"}}
     }}))
-    runner = CliRunner()
     args = ["test", "--json", "--profile", "load"]
     for suffix in ([], ["--target", "bad"], ["--target", "big", "--all"]):
-        failed = runner.invoke(app, args + suffix)
+        failed = jsonRunner.invoke(app, args + suffix)
         assert failed.exit_code and "error" in json.loads(failed.stdout)
         assert not client.calls
-    result = runner.invoke(app, args + ["--target", "big"])
+    result = jsonRunner.invoke(app, args + ["--target", "big"])
     assert json.loads(result.stdout)["tests"][0]["target"] == "Large"
-    result = runner.invoke(app, args + ["--all"])
+    result = jsonRunner.invoke(app, args + ["--all"])
     tests = json.loads(result.stdout)["tests"]
     assert [t["target"] for t in tests] == ["Small", "Large"]
     assert all(t["passed"] and t["mode"] == "Server" for t in tests)

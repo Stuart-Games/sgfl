@@ -118,17 +118,16 @@ def test_claims_are_evidence_of_intent_only_and_expire(game, monkeypatch):
     assert Path("shared").read_text() == "preserve me"
 
 
-def test_recheck_crosses_cli_and_mcp_and_ignores_unrelated_edits(game):
-    runner = CliRunner()
+def test_recheck_crosses_cli_and_mcp_and_ignores_unrelated_edits(game, jsonRunner):
     args = ["inspect", "--file", "shared", "--file", "new", "--json"]
-    result = runner.invoke(app, args)
+    result = jsonRunner.invoke(app, args)
     assert result.exit_code == 0, result.output
     snapshot = json.loads(result.stdout)["checkout"]["snapshot"]
     Path("unrelated").touch()
     params = {"files": ["new", "shared"], "expect": snapshot}
     assert agent_mcp.call("inspect_project", params)["checkout"]["snapshot"] == snapshot
     Path("new").touch()
-    rejected = runner.invoke(app, args + ["--expect", snapshot])
+    rejected = jsonRunner.invoke(app, args + ["--expect", snapshot])
     assert rejected.exit_code and "reconcile" in json.loads(rejected.stdout)["error"]
     Path("new").unlink()
     game["branch"] = "other"
