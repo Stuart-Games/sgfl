@@ -1,0 +1,11 @@
+{
+  "description": "Verify that the server loaded the shop catalog.",
+  "test": "checks/smoke.luau",
+  "profiles": {
+    "shop": {
+      "description": "Check the selected item's price on the Play client.",
+      "targets": ["Compass", "Lantern"],
+      "clientTest": "checks/price.luau"
+    }
+  }
+}

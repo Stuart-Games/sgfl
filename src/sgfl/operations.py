@@ -3,15 +3,17 @@ import hashlib
 import shutil
 import socket
 import sys
-import requests
 import typer
 from datetime import datetime
 from urllib.parse import urlparse
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from sys import platform
 from .util import *
 from .util import _getInstalledVersion  # private: not covered by the star import
 from . import cloud
+
+if TYPE_CHECKING:
+    import requests
 
 REQUEST_TIMEOUT_SECONDS = 30
 # Place uploads are multi-megabyte bodies; the 30s API timeout is not enough
@@ -19,7 +21,7 @@ REQUEST_TIMEOUT_SECONDS = 30
 UPLOAD_TIMEOUT_SECONDS = 300
 
 
-def _responseReason(res: requests.Response) -> str:
+def _responseReason(res: "requests.Response") -> str:
     contentType = res.headers.get("Content-Type", "")
 
     if "application/json" in contentType:
@@ -53,7 +55,7 @@ def _httpDiagnostics(
     url: str,
     apiKeyName: str,
     apiKey: str,
-    response: Optional[requests.Response] = None,
+    response: Optional["requests.Response"] = None,
     error: Optional[Exception] = None,
 ) -> list[str]:
     parsed = urlparse(url)
@@ -290,15 +292,14 @@ def _syncWallyPackages():
     _writeWallyStamps()
 
 
-def _runRojoBuild():
+def _runRojoBuild(output: str = "Place.rbxl"):
     _syncWallyPackages()
     runCommand(
-        ["rojo", "build", "default.project.json", "-o", "Place.rbxl"],
-        step="Compiling scripts via Rojo into Place.rbxl.",
+        ["rojo", "build", "default.project.json", "-o", output],
+        step=f"Compiling scripts via Rojo into {os.path.basename(output)}.",
         suggestions=[
             "Install Rojo or ensure it is available on PATH (rokit add rojo).",
             "Verify default.project.json exists and is valid.",
-            "Run 'rojo build default.project.json -o Place.rbxl' manually to see detailed errors.",
         ],
     )
 
@@ -498,6 +499,15 @@ def startPlace(pull: bool, servePort: Optional[int] = None):
             ],
             captureOutput=False,
         )
+
+    # Update instructions after any pull so they cannot obstruct it or replace
+    # incoming project guidance. A documentation issue should not block Start.
+    from .agents import syncProjectGuides
+
+    try:
+        syncProjectGuides()
+    except (SGFLError, OSError, UnicodeError) as err:
+        warn(f"Skipped automatic SGFL instructions update. {err}")
 
     _runRojoBuild()
     try:
@@ -773,6 +783,9 @@ def initPlace():
             g.writelines(text)
 
     writeClaudeStub()
+    from .agents import syncProjectGuides
+
+    syncProjectGuides()
 
     runCommand(["rokit", "init"], step="Initializing Rokit toolchain.")
     runCommand(["rokit", "add", "rojo"], step="Adding Rojo to toolchain.")
@@ -1429,6 +1442,8 @@ def _publishPlaceFile(
     not stop the remaining targets, so the caller gets a result record and
     decides. 429 is retried (nothing was created); other failures are not,
     because a 5xx may still have produced a version."""
+    import requests
+
     url = (
         f"https://apis.roblox.com/universes/v1/{universeId}"
         f"/places/{placeId}/versions?versionType={versionType}"

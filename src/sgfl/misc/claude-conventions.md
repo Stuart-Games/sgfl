@@ -2,7 +2,7 @@
 
 Shared rules for every Roblox project built with sgfl and Rojo. Each repo's own `CLAUDE.md` adds project facts and may override anything here.
 
-sgfl writes this file into each project as `.claude/rules/sgfl-conventions.md` (gitignored) and refreshes it on every command run there, so edit the copy in the sgfl repo (`src/sgfl/misc/claude-conventions.md`), never the one in a project.
+SGFL refreshes this gitignored file on `sgfl init`, `sgfl agents` and cloud workflow commands. Edit the template in the SGFL repo at `src/sgfl/misc/claude-conventions.md`. Also check the project's `AGENTS.md` for game-specific guidance.
 
 ## What an sgfl project is
 
@@ -16,9 +16,11 @@ sgfl writes this file into each project as `.claude/rules/sgfl-conventions.md` (
 
 ## Toolchain
 
-- Rokit manages `rojo`, `wally`, `lune` and `wally-package-types` (`~/.rokit/bin`). **Do not run `rojo`, `wally`, `sgfl` or other toolchain commands.** The developer runs them; Rojo is already serving, so script edits sync instantly and need no reminder.
-- No `luau-lsp`, `selene` or `stylua` is installed. The only offline syntax check is Lune: a script that reads each file and `pcall(luau.compile, source)`, run with `lune run <script> <files...>`. Lune 0.10.5 predates `const` and explicit generic calls (`Set.new<<T>>()`), so gsub `\nconst ` to `\nlocal ` and `<<...>>(` to `(` first, or the check stops at that line.
-- **Never check out a different commit in a submodule, or switch superproject branches, while Rojo is serving.** The file churn syncs into the place and a mid-burst disconnect leaves a mix of old and new scripts; this has broken live games. Move branch pointers without touching files (`git branch -f main <commit>`), and only `git checkout` when the worktree is already at that commit.
+- For local testing with SGFL 2.16+, first use `sgfl inspect --json` or SGFL MCP's `inspect_project`. Run the listed test for the requested target and verify the result. Use the returned `studio_id` for interactive Studio MCP work and `sgfl stop <id>` for your session when done. Change source on disk and relaunch to test a new snapshot. Never upload a local build.
+- `sgfl build --local` writes `dist/local.rbxl` without a cloud save. `sgfl build <env>` creates Saved versions. `sgfl start` publishes. Leave cloud commands and the shared Rojo server to the developer unless explicitly asked.
+- Rokit manages `rojo`, `wally`, `lune` and `wally-package-types` (`~/.rokit/bin`). A local snapshot needs no additional Rojo server.
+- Check the project's `rokit.toml` and test scripts for its available tools. Use the project's own checks alongside the relevant Studio test.
+- Share the active checkout and existing Rojo server. Leave shared Git state alone unless explicitly asked. Check the branch and Rojo directory before editing. Use `sgfl claim --owner NAME PATH...` and `sgfl claim --done` to signal intended edits. Review `sgfl inspect --file PATH --json`, repeat with `--expect SNAPSHOT` just before writing, and reconcile intervening edits. Preserve unrelated changes and run one combined test and review at handoff.
 - Rojo's watcher can miss `sed -i` (it replaces the file). Edit with the Edit tool or a Python open/write, and after any suspicious edit confirm the synced `Source` in Studio before testing.
 - Put edit scripts on disk rather than piping them through a Bash heredoc, which unescapes backslashes once and turns `"\r\n"` into control characters.
 - **`Edit` "String to replace not found"** is almost always a tab mismatch: sources indent with hard tabs. Start `old_string` mid-line for single-line changes, or copy the exact bytes from a fresh narrow `Read`. As a last resort do the replacement in PowerShell with `[System.IO.File]::ReadAllText`/`WriteAllText` and `New-Object System.Text.UTF8Encoding($false)`, building tabs with `$t = "\`t"`. Files are UTF-8 without BOM, LF line endings.
@@ -28,7 +30,7 @@ sgfl writes this file into each project as `.claude/rules/sgfl-conventions.md` (
 
 ## Studio MCP server
 
-- Call `get_studio_state` first. Make MCP edits only in Edit mode; in Play mode, tell the developer and wait, and treat reads as possibly stale since they may be mid-game.
+- Check the Studio ID and mode first. In a disposable SGFL session, use Play for runtime checks and Edit for inspecting the build. Leave the developer's Play session alone.
 - `execute_luau` runs in the Assistant sandbox (identity 10, reduced capabilities). In Edit mode it **cannot `require` project modules or reparent scripts**, and even where a require works it gets a fresh module table with empty state. Use it for inspecting and editing non-script instances, and for deleting scratch scripts.
 - To run project code: write a tagged `Script` with `multi_edit` (for example `ServerScriptService.MCPCheck`), `start_stop_play(true)`, `get_console_output`, `start_stop_play(false)`, then `Destroy()` it via `execute_luau`. Each Play starts fresh, which also side-steps the stale require cache (Rojo updates `Source` in place, so a cached module survives the sync). If the first `multi_edit` is refused, say what you want to create and why, and retry once the developer says go. Never leave scratch scripts in the place.
 - An MCP edit that only changes attributes may not mark the place modified, so Studio skips the save and `sgfl save` silently omits it. After such an edit, ask the developer to make a trivial manual edit before saving, and diff the saved `.sgfl` for the expected lines before committing.
@@ -38,7 +40,7 @@ sgfl writes this file into each project as `.claude/rules/sgfl-conventions.md` (
 ## Working with the developer
 
 - **Ask questions when in doubt** rather than guessing.
-- There are no automated tests; Studio is the only test surface. When debugging and stuck, add tagged `print` diagnostics for the developer to run rather than guessing further, and ask for more information when you cannot find the issue. Drive repros through instances and remotes, not module state.
+- Check `sgfl.local.json` for a project Play test. Without a configured check, `sgfl test` verifies only startup. Drive repros through instances and remotes.
 - The developer builds models and visual assets by hand in Studio. Supply the functional contract, the code and the checks; do not try to build visuals.
 - Flag performance costs before adding them: per-frame allocations, new `RunService` connections, hot-path table churn. Prefer extending an existing per-frame loop over starting a new one.
 

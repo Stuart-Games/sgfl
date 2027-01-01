@@ -271,16 +271,98 @@ def extract(data, allowlist=None):
     return results, problems
 
 
-def patchFile(data, patches):
+def _lz4PropClassId(raw):
+    """Read the class id only if the LZ4 block starts with four literal bytes."""
+    if len(raw) < 5 or raw[:4] == ZSTD_MAGIC or raw[0] >> 4 < 4:
+        return None
+    pos = 1
+    if raw[0] >> 4 == 15:
+        # Extended literal length: a run of 255s and one final length byte.
+        while pos < len(raw) and raw[pos] == 255:
+            pos += 1
+        pos += 1
+    if pos + 4 <= len(raw):
+        return struct.unpack_from("<I", raw, pos)[0]
+    return None
+
+
+# Lune lacks reflection for these service properties. Their wire
+# types were verified against a cloud-assembled Studio file.
+# Keep them local to avoid changing cloud projection or overriding reflection.
+_LOCAL_PROP_FALLBACKS = {
+    ("Lighting", "AmbientOcclusionIntensity"): 0x04,
+    ("StarterPlayer", "UseImprovedCharacterEvents"): 0x12,
+    ("Workspace", "InputSinkEnabled"): 0x12,
+    ("Workspace", "ParticlesUseDynamicWind"): 0x12,
+}
+
+# Type byte and payload for one instance, verified against Studio's binary
+# output. Nonempty content may reference other tables in the original file.
+# Never transplant such references into a different binary.
+TERRAIN_MAP = ("Terrain", "VoxelGridAssetContentMap")
+LOCAL_EMPTY = {
+    ("Workspace", "ExplorerIconContent"): b"\x22" + bytes(16),
+    TERRAIN_MAP: b"\x23\x02" + bytes(8),
+}
+
+
+def splitEmptyTerrainMap(data):
+    """Set aside only a known empty map from a standalone Terrain model.
+
+    Lune cannot deserialize type 0x23. Preserve any other encoding in the
+    input so unsupported nonempty maps still produce an integrity warning.
+    """
+    if not data.startswith(MAGIC) or len(data) < 32 or struct.unpack_from("<II", data, 16) != (1, 1):
+        return data, False
+    pos = 32
+    terrainId = None
+    while pos + 16 <= len(data):
+        start = pos
+        name, comp, size = struct.unpack_from("<4sII", data, start)
+        pos += 16 + (comp or size)
+        if name not in (b"INST", b"PROP") or size > 128:
+            continue
+        body = data[start + 16:pos]
+        if comp:
+            decode = zstdDecompress if body.startswith(ZSTD_MAGIC) else lz4Decompress
+            body = decode(body, size)
+        classId = struct.unpack_from("<I", body)[0]
+        prop, offset = readString(body, 4)
+        if name == b"INST" and prop == "Terrain":
+            terrainId = classId
+        elif (name == b"PROP" and classId == terrainId and prop == TERRAIN_MAP[1]
+              and body[offset:] == LOCAL_EMPTY[TERRAIN_MAP]):
+            return data[:start] + data[pos:], True
+    return data, False
+
+
+def _localPropType(key, value, localTypes):
+    """Lune can omit entire property chunks. Never infer a numeric wire type."""
+    if key in ALLOWLIST:
+        return ALLOWLIST[key]
+    if isinstance(value, bytes):
+        return 0x01
+    if isinstance(value, bool):
+        return 0x02
+    reflected = localTypes.get(".".join(key)) or ""
+    if not reflected:
+        return _LOCAL_PROP_FALLBACKS.get(key)
+    if reflected == "Enum" or reflected.startswith("Enum."):
+        return 0x12
+    return {"Int32": 0x03, "Float32": 0x04, "Float64": 0x05}.get(reflected)
+
+
+def patchFile(data, patches, *, localTypes=None):
     """Write values back into place-file bytes.
 
     `patches` is {(className, propName): [values]} (one value per instance of
     the class, in file order). Returns
     (patchedBytes, appliedKeys, problems, omitted). `problems` are fatal —
     something was wrong with a value we could have written. `omitted` are
-    properties the engine did not serialize at all, which cannot be written
-    and are reported rather than fatal; see the tail of this function.
-    Only matching PROP chunks are touched; everything else is copied verbatim.
+    properties the engine did not serialize and we could not safely restore.
+    Only local builds supply `localTypes` (Class.Property -> reflected type)
+    to add missing singleton PROP chunks. Cloud builds only rewrite existing
+    chunks. Other chunks are always copied verbatim.
     """
     if data[: len(MAGIC)] != MAGIC:
         return data, set(), ["not a Roblox binary file (magic mismatch)"], []
@@ -293,6 +375,7 @@ def patchFile(data, patches):
     applied = set()
     problems = []
     omitted = []
+    insertAt = None
 
     while pos + 16 <= len(data):
         chunkStart = pos
@@ -319,6 +402,13 @@ def patchFile(data, patches):
             classNames[classId] = cname
             classCounts[classId] = struct.unpack_from("<I", body, p + 1)[0]
         elif chunkName == b"PROP":
+            if localTypes is not None and comp:
+                # Large Source and StringValue chunks dominate local builds.
+                # Copy unrelated classes straight from Lune without decoding.
+                classId = _lz4PropClassId(memoryview(data)[bodyStart:chunkEnd])
+                if classId in classNames and classNames[classId] not in wantedClasses:
+                    out += rawChunk
+                    continue
             body = None
             try:
                 body = getBody()
@@ -346,7 +436,11 @@ def patchFile(data, patches):
                                 f"file has {count} instances) — NOT patched"
                             )
                         else:
-                            encoded = encodeValues(typeId, values)
+                            if localTypes is not None and key in LOCAL_EMPTY and values == [None]:
+                                raw = LOCAL_EMPTY[key]
+                                encoded = raw[1:] if typeId == raw[0] else None
+                            else:
+                                encoded = encodeValues(typeId, values)
                             if encoded is None:
                                 problems.append(
                                     f"{cname}.{pname}: unencodable type 0x{typeId:02x} — NOT patched"
@@ -356,22 +450,37 @@ def patchFile(data, patches):
                                 replacement = chunkName + struct.pack("<III", 0, len(newBody), 0) + newBody
                                 applied.add(key)
 
+        if insertAt is None and chunkName in (b"PRNT", b"END\x00"):
+            insertAt = len(out)
         out += replacement if replacement is not None else rawChunk
         if chunkName == b"END\x00":
             break
 
     out += data[pos:]  # never drop trailing bytes
 
-    presentClasses = set(classNames.values())
-    for key in patches:
+    classIds = {}
+    for classId, name in classNames.items():
+        # A class split across multiple INST chunks is not a singleton.
+        classIds[name] = classId if name not in classIds else None
+    additions = bytearray()
+    for key, values in patches.items():
         if key in applied or any(f"{key[0]}.{key[1]}" in prob for prob in problems):
             continue
-        if key[0] in presentClasses:
-            # The class is in the file, so the subtree built fine — the engine
-            # simply serialized this property at its default and omitted it.
-            # There is no chunk to rewrite and no way to insert one, so failing
-            # here does not protect anything: it just makes the project
-            # permanently unbuildable. Report it and keep the engine's value.
+        if key[0] in classIds:
+            classId = classIds[key[0]]
+            if localTypes is not None and insertAt is not None and classCounts.get(classId) == len(values) == 1:
+                raw = LOCAL_EMPTY.get(key) if values == [None] else None
+                if raw is None:
+                    typeId = _localPropType(key, values[0], localTypes)
+                    if typeId is not None:
+                        raw = bytes([typeId]) + encodeValues(typeId, values)
+                if raw is not None:
+                    name = key[1].encode("utf-8")
+                    body = struct.pack("<II", classId, len(name)) + name + raw
+                    additions += b"PROP" + struct.pack("<III", 0, len(body), 0) + body
+                    applied.add(key)
+                    continue
+            # Absent property with no safe representation. Keep the default.
             omitted.append(
                 f"{key[0]}.{key[1]}: not serialized in the applied place "
                 f"(engine default) — keeping the engine's value"
@@ -382,6 +491,8 @@ def patchFile(data, patches):
             problems.append(
                 f"{key[0]}.{key[1]}: class {key[0]} is absent from the file entirely — NOT patched"
             )
+    if additions:
+        out[insertAt:insertAt] = additions
     return bytes(out), applied, problems, omitted
 
 

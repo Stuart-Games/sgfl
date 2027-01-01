@@ -1,0 +1,7 @@
+{
+  "name": "Local shop",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {"$className": "ReplicatedStorage"}
+  }
+}

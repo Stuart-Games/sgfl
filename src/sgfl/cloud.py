@@ -25,8 +25,6 @@ import sys
 import time
 from typing import Optional
 
-import requests
-
 from . import sidecar
 from .util import (
     SGFLError,
@@ -120,6 +118,8 @@ def _cloudRequest(
     allowUnsafeRetry: bool = False,
     **kwargs,
 ):
+    import requests
+
     headers = {"x-api-key": key, **kwargs.pop("headers", {})}
     timeout = kwargs.pop("timeout", REQUEST_TIMEOUT_SECONDS)
 
@@ -175,6 +175,8 @@ def _cloudRequest(
 def _getWithRetry(url: str, *, step: str):
     """Plain GET on a pre-signed URL (no API key), with the same backoff as
     _cloudRequest. Returns the final response — the caller checks its status."""
+    import requests
+
     attempt = 0
     while True:
         response = None
@@ -235,6 +237,8 @@ def runExecutionTask(
     Returns the final task resource (with 'output'; plus 'binaryOutput' bytes
     attached under that key when enableBinaryOutput is set).
     """
+    import requests
+
     placePath = f"universes/{universeId}/places/{placeId}"
     if version is not None:
         placePath += f"/versions/{version}"
@@ -330,6 +334,8 @@ def runExecutionTask(
 
 def createBinaryInput(universeId: str, executionKey: str, data: bytes) -> str:
     """Upload `data` as a task binary input; returns the resource path."""
+    import requests
+
     response = _cloudRequest(
         "POST",
         f"{CLOUD_BASE}/universes/{universeId}/luau-execution-session-task-binary-inputs",
@@ -410,6 +416,8 @@ def verifyKey(keyName: str, key: str, universeId: str) -> dict:
     before deciding, so one dead key must not hide the state of the others.
     """
     url = f"{CLOUD_BASE}/universes/{universeId}"
+    import requests
+
     try:
         response = requests.get(url, headers={"x-api-key": key}, timeout=REQUEST_TIMEOUT_SECONDS)
     except requests.RequestException as exc:
@@ -1093,18 +1101,23 @@ def collectEntryFiles(assetTable: dict) -> list[tuple[str, bytes]]:
     return files
 
 
-def parseSidecarBlocks(assetTable: dict) -> dict:
+def parseSidecarBlocks(assetTable: dict, entryFiles: Optional[dict] = None) -> dict:
     """Read [!sidecar X] blocks from entry .sgfl files -> {(class, prop): [value]}."""
     patches = {}
     for name, spec in assetTable.items():
         if "." in spec["robloxPath"]:
             continue
         rootClass = spec["robloxPath"]
-        path = getFileURI(f"{spec['folder']}/{name}.sgfl")
-        if not os.path.isfile(path):
-            continue
-        with open(path, "r", encoding="utf-8") as f:
-            lines = f.read().split("\n")
+        relative = f"{spec['folder']}/{name}.sgfl"
+        if entryFiles is not None:
+            # A local build must patch the same snapshot it hashed and applied.
+            lines = entryFiles.get(relative, b"").decode("utf-8").split("\n")
+        else:
+            path = getFileURI(relative)
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.read().split("\n")
         currentClass = None
         for line in lines:
             if line.startswith("[!sidecar ") and line.endswith("]"):

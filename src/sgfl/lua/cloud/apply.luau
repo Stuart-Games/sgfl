@@ -28,9 +28,14 @@
 	on both "file" and "children" mode entries.
 ]]
 
-local HttpService = game:GetService("HttpService")
-local SerializationService = game:GetService("SerializationService")
-local AssetService = game:GetService("AssetService")
+-- The local driver supplies adapters for engine-only operations. The entry
+-- interpreter, including filters, references and hook, is shared verbatim.
+local taskInput, localDriver = ...
+local HttpService = if localDriver then localDriver.HttpService else game:GetService("HttpService")
+local SerializationService = if localDriver
+	then localDriver.SerializationService
+	else game:GetService("SerializationService")
+local AssetService = if localDriver then nil else game:GetService("AssetService")
 
 -- Execution sessions kill a script that runs ~10 s without yielding
 -- ("Script timeout: exhausted allowed execution time") — the same rule as
@@ -53,14 +58,15 @@ local POSTAPPLY = __SGFL_POSTAPPLY__
 local warnings = {}
 local function addWarning(message: string)
 	table.insert(warnings, message)
-	print("WARN: " .. message)
+	if not localDriver then
+		print("WARN: " .. message)
+	end
 end
 
 ------------------------------------------------------------------------------
 -- Input container
 ------------------------------------------------------------------------------
 
-local taskInput = ({ ... })[1]
 assert(taskInput and taskInput.BinaryInput, "apply_v2 requires a BinaryInput container")
 local inputBuffer: buffer = taskInput.BinaryInput
 local manifestLen = buffer.readu32(inputBuffer, 0)
@@ -562,6 +568,10 @@ local function routeToPatch(inst: Instance, entryRoot: Instance, name: string, v
 	end
 	local t = typeof(value)
 	if t == "EnumItem" then
+		if localDriver then
+			-- Lune may know the enum before it knows the property itself.
+			localDriver.types[inst.ClassName .. "." .. name] = tostring(value.EnumType)
+		end
 		table.insert(patchProps, { className = inst.ClassName, prop = name, value = (value :: EnumItem).Value })
 		return true
 	end
@@ -589,6 +599,9 @@ local function applyProps(inst: Instance, block: Block, entryRoot: Instance, pat
 		end
 		local okDecode, value = pcall(decodeValue, valueText)
 		if not okDecode then
+			if localDriver and localDriver.deferProperty(inst, name, valueText, patchProps) then
+				continue
+			end
 			addWarning(pathLabel .. "." .. name .. ": " .. tostring(value))
 			continue
 		end
@@ -607,6 +620,9 @@ local function applyProps(inst: Instance, block: Block, entryRoot: Instance, pat
 			end)
 		end
 		if not okSet then
+			if localDriver and localDriver.deferProperty(inst, name, valueText, patchProps) then
+				continue
+			end
 			if not routeToPatch(inst, entryRoot, name, value) then
 				addWarning(pathLabel .. "." .. name .. " set failed: " .. tostring(setErr))
 			end
@@ -688,6 +704,10 @@ end
 
 -- merge a deserialized Terrain into the live singleton
 local function mergeTerrain(deserialized: Instance)
+	if localDriver then
+		localDriver.replaceTerrain(deserialized)
+		return
+	end
 	local live = workspace.Terrain :: any
 	local incoming = deserialized :: any
 	local okRegion, regionErr = pcall(function()
@@ -756,6 +776,19 @@ local function resolveEntryRoot(robloxPath: string): (Instance?, string?)
 	return cursor, nil
 end
 
+local function canCreate(className: string): boolean
+	if localDriver then
+		return localDriver.canCreate(className)
+	end
+	local ok, probe = pcall(function()
+		return Instance.new(className)
+	end)
+	if ok then
+		(probe :: Instance):Destroy()
+	end
+	return ok
+end
+
 local function clearEntryRoot(root: Instance, rootAbsolute: { string }, isService: boolean, entry)
 	for _, child in root:GetChildren() do
 		if not child.Archivable then
@@ -773,15 +806,9 @@ local function clearEntryRoot(root: Instance, rootAbsolute: { string }, isServic
 		if not isManaged(child, entry) then
 			continue
 		end
-		if isService then
-			-- non-creatable singletons (StarterPlayerScripts etc.) are reused, not destroyed
-			local okNew, probe = pcall(function()
-				return Instance.new(child.ClassName)
-			end)
-			if not okNew then
-				continue
-			end
-			(probe :: Instance):Destroy()
+		-- Keep non-creatable singletons (StarterPlayerScripts etc.) for reuse.
+		if isService and not canCreate(child.ClassName) then
+			continue
 		end
 		child:Destroy()
 	end
@@ -850,15 +877,8 @@ local function applyBlocks(blocks: { Block }, root: Instance, entryRoot: Instanc
 		-- reuse an existing non-creatable child (StarterPlayerScripts, Terrain, ...)
 		local inst: Instance? = nil
 		local existing = findOccurrence(parent, leaf.name, leaf.occurrence)
-		if existing and existing.ClassName == block.className then
-			local okNew, probe = pcall(function()
-				return Instance.new(block.className)
-			end)
-			if okNew then
-				(probe :: Instance):Destroy()
-			else
-				inst = existing -- non-creatable: reuse
-			end
+		if existing and existing.ClassName == block.className and not canCreate(block.className) then
+			inst = existing
 		end
 		if not inst then
 			local okNew, created = pcall(function()
@@ -1121,6 +1141,9 @@ end
 -- Post-apply hook + save
 ------------------------------------------------------------------------------
 
+if localDriver then
+	localDriver.mountModels()
+end
 if POSTAPPLY then
 	local okHook, hookErr = pcall(POSTAPPLY, game)
 	if not okHook then
@@ -1128,8 +1151,12 @@ if POSTAPPLY then
 	end
 end
 
-local baseVersion = game.PlaceVersion
-AssetService:SavePlaceAsync()
+local baseVersion, savedVersion
+if not localDriver then
+	baseVersion = game.PlaceVersion
+	AssetService:SavePlaceAsync()
+	savedVersion = game.PlaceVersion
+end
 
 -- The driver needs the version this save produced: baseVersion + 1 only holds
 -- if nothing else wrote to the place during the (multi-minute) task. Report
@@ -1137,7 +1164,7 @@ AssetService:SavePlaceAsync()
 -- authoritative; if not, it still equals baseVersion and the driver falls back.
 return {
 	baseVersion = baseVersion,
-	savedVersion = game.PlaceVersion,
+	savedVersion = savedVersion,
 	appliedEntries = appliedEntries,
 	resolvedRefs = resolvedRefs,
 	failedRefs = failedRefs,

@@ -1,4 +1,6 @@
 import typer
+from contextlib import redirect_stdout
+from pathlib import Path
 from typing import Annotated, Optional, Callable
 from .util import *
 from .operations import *
@@ -10,13 +12,17 @@ def _runTask(
     detailed: bool,
     pullEnabled: bool,
     envDiagnosticKeys: list[str],
-    fn: Callable[[], None],
+    fn: Callable,
+    localOnly: bool = False,
 ):
-    if taskName != "update":
-        checkForUpdates()
-    syncClaudeConventions()
+    if not localOnly:
+        if taskName != "update":
+            checkForUpdates()
+        # Start and init refresh both guides after pulling or scaffolding.
+        if taskName not in ("start", "init"):
+            syncClaudeConventions()
     try:
-        fn()
+        return fn()
     except typer.BadParameter:
         raise
     except typer.Exit:
@@ -24,7 +30,7 @@ def _runTask(
     except SGFLError as err:
         printSgflError(
             err,
-            includeEnvDiagnostics=detailed,
+            includeEnvDiagnostics=detailed and not localOnly,
             envDiagnosticKeys=envDiagnosticKeys,
             includeDetailedDiagnostics=detailed,
             taskName=taskName,
@@ -41,7 +47,7 @@ def _runTask(
                     "If this keeps happening, report the command and full error text to maintainers.",
                 ],
             ),
-            includeEnvDiagnostics=detailed,
+            includeEnvDiagnostics=detailed and not localOnly,
             envDiagnosticKeys=envDiagnosticKeys,
             includeDetailedDiagnostics=detailed,
             taskName=taskName,
@@ -208,21 +214,139 @@ def init():
     )
 
 
+LocalConfig = Annotated[Optional[Path], typer.Option("--config", help="Local build settings (default sgfl.local.json).")]
+CloudArtifact = Annotated[Optional[Path], typer.Option(
+    "--cloud", help="Use a copy of an existing cloud-built .rbxl. Makes no cloud requests."
+)]
+JsonOutput = Annotated[bool, typer.Option("--json", help="Write a JSON result to stdout and progress to stderr.")]
+StudioProfile = Annotated[Optional[str], typer.Option("--profile", help="Run a named local Edit preparation before Play.")]
+StudioTarget = Annotated[Optional[str], typer.Option("--target", help="Target ID or alias from sgfl inspect.")]
+
+
+def _localCommand(name, fn, asJson=False, detailed=False):
+    def invoke():
+        try:
+            return fn()
+        except (OSError, ValueError) as err:
+            raise SGFLError(f"Could not run local {name}.", details=str(err)) from err
+
+    output = sys.stdout
+    with redirect_stdout(sys.stderr if asJson else output):
+        try:
+            result = _runTask(name, detailed=detailed, pullEnabled=False, envDiagnosticKeys=[], fn=invoke, localOnly=True)
+        except typer.Exit as exc:
+            if asJson:
+                err = exc.__context__
+                print(json.dumps({"error": str(err), "details": getattr(err, "details", None)}), file=output)
+            raise
+    if asJson:
+        print(json.dumps(result))
+
+
+def agents(
+    codex: Annotated[bool, typer.Option("--codex", help="Register SGFL MCP in this project's .codex/config.toml.")] = False,
+):
+    """Refresh the SGFL section in AGENTS.md and the project's Claude Code rules."""
+    from . import agents as setup, discovery, local
+
+    def run():
+        discovery.inspectProject(local.readConfig(None))
+        if not setup.syncProjectGuides():
+            print("AGENTS.md already current.")
+        if codex:
+            print("Registered project MCP server." if setup.registerCodex() else "Project MCP already registered.")
+
+    _localCommand("agents", run)
+
+
+def mcp(
+    project: Annotated[Path, typer.Option("--project", file_okay=False, exists=True, resolve_path=True)] = Path("."),
+):
+    """Serve local-only project tools over MCP stdio."""
+    from .agent_mcp import serve
+    os.chdir(project)
+    serve()
+
+
+def claim(
+    files: Annotated[Optional[list[str]], typer.Argument(help="Checkout-relative paths you intend to edit.")] = None,
+    owner: Annotated[Optional[str], typer.Option("--owner", help="Display name for this intent.")] = None,
+    done: Annotated[bool, typer.Option("--done", help="Clear only your own edit intent.")] = False,
+    asJson: JsonOutput = False,
+):
+    """Show your planned files to other agents for one hour. Replaces your prior list. Never locks files."""
+    from . import activity
+
+    def run():
+        result = activity.claim(files or (), owner, done)
+        if not asJson:
+            if result.get("overlaps"):
+                warn("Overlapping claims on " + ", ".join(result["overlaps"]))
+            print("Claim cleared." if done else f"Claimed by {result['owner']} for one hour.")
+        return result
+    _localCommand("claim", run, asJson)
+
+
+def inspectCmd(
+    asJson: JsonOutput = False,
+    files: Annotated[Optional[list[str]], typer.Option("--file", help="Check this path for edits. Repeat for more files.")] = None,
+    expect: Annotated[Optional[str], typer.Option("--expect", help="Fail if the selected files or checkout changed.")] = None,
+):
+    """Inspect Git, Rojo, edit claims and runnable tests without launching Studio."""
+    from . import discovery, local
+
+    def run():
+        report = discovery.inspectProject(local.readConfig(None), files or (), expect)
+        if not asJson:
+            print(report["project"])
+            state = report["checkout"]
+            print(f"{state['root']}  {state['branch'] or 'no branch'}  {state['revision'][:12]}")
+            if state.get("subject"):
+                print(f"Last commit  {state['subject']}")
+            if state.get("ahead") is not None:
+                fetched = time.strftime("%Y-%m-%d %H:%M", time.localtime(state["fetchHeadTime"])) if state.get("fetchHeadTime") else "unknown"
+                print(f"Local {state['upstream']}  {state['ahead']} ahead, {state['behind']} behind. Last fetch activity {fetched}.")
+            elif state.get("branch"):
+                print("Upstream comparison unavailable." if state.get("upstream") else "No upstream configured.")
+            else:
+                print("Git status unavailable.")
+            print(f"Rojo {state['rojo']['status']} (configured port {state['rojo']['configuredPort']})")
+            for listener in state["rojo"]["listeners"]:
+                connection = "Studio connected" if listener["studioConnected"] else "Studio connection unknown"
+                print(f"  listening on {listener['port']}  cwd {listener['cwd'] or 'unknown'}  {connection}, sync unverified")
+            for peer in state["otherCheckouts"]:
+                print(f"Other checkout  {peer['root']}  {peer['branch']}  {peer['revision'][:12]}")
+            for group in ("staged", "unstaged", "untracked", "conflicts", "claimConflicts"):
+                for path in state.get(group, []):
+                    print(f"  {group}  {path}")
+            for path, people in state["claims"].items():
+                print(f"  claimed  {path}  {', '.join(c['owner'] for c in people)}")
+            if files:
+                if state["overlaps"]:
+                    warn("Existing changes in " + ", ".join(state["overlaps"]))
+                print(f"Snapshot {state['snapshot']}")
+            for entry in report["tests"]:
+                print(f"{entry['name']}  {entry['description']}\n  {entry['command']}")
+        return report
+    _localCommand("inspect", run, asJson)
+
+
 def build(
     env: Annotated[
-        str,
-        typer.Argument(
-            help="Env name. Loads .env.<env> on top of ~/.sgfl/credentials.",
-        ),
-    ],
+        Optional[str], typer.Argument(help="Required for cloud builds. Omit with --local."),
+    ] = None,
     out: Annotated[
-        str,
+        Optional[str],
         typer.Option(
             "--out",
             "-o",
-            help="Where to write the finished place file.",
+            help="Defaults to dist/local.rbxl with --local, dist/place.rbxl for cloud builds.",
         ),
-    ] = "dist/place.rbxl",
+    ] = None,
+    local: Annotated[bool, typer.Option("--local", help="Use Rojo and Lune without loading cloud credentials.")] = False,
+    config: LocalConfig = None,
+    noCache: Annotated[bool, typer.Option("--no-cache", help="Reassemble and refresh the local cache.")] = False,
+    asJson: JsonOutput = False,
     noBuild: Annotated[
         bool,
         typer.Option(
@@ -246,15 +370,25 @@ def build(
         typer.Option("--detailed", "-d", help="Print detailed .env and HTTP diagnostics if an error occurs."),
     ] = False,
 ):
-    """Build the final place file without publishing it.
+    """Build a place without publishing. Use --local for a disposable development build.
 
-    Runs rojo plus the cloud apply against the scratch build place
-    (PLACE_ID_BUILD) and writes sidecar-patched bytes to --out. Publish them
-    later with `sgfl upload`. Safe to run unattended: no live place is touched.
-
-    Resolves no publish targets, so with UNIVERSE_ID_BUILD set it needs no
-    place ID belonging to the game at all.
+    With ENV, create Saved versions on the configured cloud build place and
+    write a release artifact for sgfl upload.
     """
+    if local:
+        if env or noBuild:
+            raise typer.BadParameter("--local cannot be combined with ENV or --no-build.")
+        from .local import buildLocal, readConfig
+
+        return _localCommand(
+            "build --local",
+            lambda: buildLocal(Path(out or "dist/local.rbxl"), readConfig(config),
+                               noCache=noCache, failOnWarn=failOnWarn),
+            detailed=detailed, asJson=asJson,
+        )
+    if not env or config is not None or noCache or asJson:
+        raise typer.BadParameter("Use sgfl build --local [--config FILE] [--no-cache] or sgfl build ENV.")
+    out = out or "dist/place.rbxl"
     loadCredentials()
     loadConfig()
     _runTask(
@@ -270,6 +404,98 @@ def build(
         ],
         fn=lambda: buildArtifact(env, outPath=out, noBuild=noBuild, failOnWarn=failOnWarn),
     )
+
+
+def headless(
+    play: Annotated[bool, typer.Option("--play", help="Start Play after opening the local copy.")] = False,
+    owner: Annotated[Optional[str], typer.Option("--owner", help="Agent name (defaults to SGFL_OWNER or your login).")] = None,
+    config: LocalConfig = None,
+    profile: StudioProfile = None,
+    target: StudioTarget = None,
+    cloud: CloudArtifact = None,
+    asJson: JsonOutput = False,
+):
+    """Open an isolated Studio session. Use the returned studio_id with Roblox MCP."""
+    from . import discovery
+    from .headless import launch
+    from .local import readConfig
+    from .studio_mcp import StudioMCP
+
+    if cloud and (config or profile):
+        raise typer.BadParameter("--cloud opens an existing file and does not apply --config or --profile.")
+
+    def run():
+        settings = {} if cloud else readConfig(config)
+        discovery.select(settings, profile, target, cloud=cloud)
+        with StudioMCP() as client:
+            record = launch(client, settings, play=play, owner=owner,
+                            cloud=cloud, profile=profile, target=target)
+        if not asJson:
+            print(f"{record['mode']} session {record['id']}   studio_id {record['studio_id']}")
+            print(f"Close with {discovery.command()} stop {record['id']}")
+        return record
+    _localCommand("headless", run, asJson)
+
+
+def sessions(asJson: JsonOutput = False):
+    """List SGFL sessions for this user across projects."""
+    from .headless import sessions as listSessions
+    from .studio_mcp import StudioMCP
+
+    def run():
+        with StudioMCP() as client:
+            records = listSessions(client)
+        if not asJson:
+            print("ID            MODE          OWNER   MINE   PROFILE   TARGET   HEAD   BUILD   STUDIO_ID   PROJECT")
+            for s in records:
+                print(f"{s['id']}  {s['mode']:<12}  {s['owner']}  {'yes' if s['mine'] else 'no'}  {s.get('profile') or '-'}  "
+                      f"{s.get('target') or '-'}  {s['revision'][:8]}  "
+                      f"{s['sha256'][:12]}  {s['studio_id']}  {s['project']}")
+        return records
+    _localCommand("sessions", run, asJson)
+
+
+def stop(id: Annotated[str, typer.Argument(help="SGFL session ID from sgfl sessions.")]):
+    """Close one verified local SGFL session and discard its copy."""
+    from .headless import stop as stopSession
+    from .studio_mcp import StudioMCP
+
+    def run():
+        with StudioMCP() as client:
+            stopSession(client, id)
+        print(f"Closed {id}.")
+    _localCommand("stop", run)
+
+
+def test(
+    script: Annotated[Optional[Path], typer.Argument(help="Luau check (default project test or Play startup).")] = None,
+    config: LocalConfig = None,
+    profile: StudioProfile = None,
+    target: StudioTarget = None,
+    allTargets: Annotated[bool, typer.Option("--all", help="Test each target in this profile in a fresh session.")] = False,
+    asJson: JsonOutput = False,
+    cloud: CloudArtifact = None,
+    clientSide: Annotated[bool, typer.Option("--client", help="Run the check on the Play client.")] = False,
+    logs: Annotated[bool, typer.Option("--logs", help="Print Studio console output before closing.")] = False,
+    timeout: Annotated[int, typer.Option("--timeout", min=1, max=900, help="Luau timeout in seconds.")] = 30,
+):
+    """Run a Studio Play check and close the disposable session, including on failure."""
+    from . import discovery
+    from .headless import runChecks
+    from .local import readConfig
+    from .studio_mcp import StudioMCP
+
+    def run():
+        settings = readConfig(config)
+        discovery.select(settings, profile, target, allTargets=allTargets, cloud=cloud)
+        with StudioMCP() as client:
+            report = runChecks(client, settings, script=script, cloud=cloud, clientSide=clientSide,
+                               timeout=timeout, logs=logs, profile=profile, target=target, allTargets=allTargets)
+        if not asJson:
+            for testResult in report["tests"]:
+                print(f"PASS {testResult['result']}")
+        return report
+    _localCommand("test", run, asJson)
 
 
 def preflightCmd(

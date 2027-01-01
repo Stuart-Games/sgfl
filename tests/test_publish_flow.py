@@ -5,6 +5,7 @@ guard rails, artifact validation, env precedence, and retry classification.
 """
 
 import pytest
+import requests
 import typer
 
 from sgfl import cloud, operations, util
@@ -239,7 +240,7 @@ class FakeProbeResponse:
 )
 def test_key_liveness_reads_only_the_status_code(monkeypatch, status, alive):
     monkeypatch.setattr(
-        cloud.requests, "get", lambda *a, **k: FakeProbeResponse(status, "body")
+        requests, "get", lambda *a, **k: FakeProbeResponse(status, "body")
     )
 
     assert cloud.verifyKey("PUBLISH_KEY", "k" * 20, "42")["alive"] is alive
@@ -249,9 +250,9 @@ def test_key_liveness_survives_a_network_error(monkeypatch):
     """One unreachable probe must not be reported as a dead key."""
 
     def boom(*args, **kwargs):
-        raise cloud.requests.RequestException("no route")
+        raise requests.RequestException("no route")
 
-    monkeypatch.setattr(cloud.requests, "get", boom)
+    monkeypatch.setattr(requests, "get", boom)
 
     assert cloud.verifyKey("PUBLISH_KEY", "k" * 20, "42")["alive"] is None
 
@@ -265,7 +266,7 @@ def preflightEnv(monkeypatch, isolatedCwd, cleanEnv):
 
 
 def test_preflight_passes_when_every_key_is_alive(preflightEnv):
-    preflightEnv.setattr(cloud.requests, "get", lambda *a, **k: FakeProbeResponse(200))
+    preflightEnv.setattr(requests, "get", lambda *a, **k: FakeProbeResponse(200))
 
     result = operations.preflight("prod")
 
@@ -279,7 +280,7 @@ def test_preflight_names_the_dead_key(preflightEnv):
     def probe(url, headers=None, **kwargs):
         return FakeProbeResponse(401 if headers["x-api-key"].startswith("p") else 200)
 
-    preflightEnv.setattr(cloud.requests, "get", probe)
+    preflightEnv.setattr(requests, "get", probe)
 
     with pytest.raises(SGFLError) as excinfo:
         operations.preflight("prod")
@@ -290,7 +291,7 @@ def test_preflight_names_the_dead_key(preflightEnv):
 
 def test_preflight_reports_a_missing_key(preflightEnv):
     preflightEnv.delenv("EXECUTION_KEY")
-    preflightEnv.setattr(cloud.requests, "get", lambda *a, **k: FakeProbeResponse(200))
+    preflightEnv.setattr(requests, "get", lambda *a, **k: FakeProbeResponse(200))
 
     with pytest.raises(SGFLError) as excinfo:
         operations.preflight("prod")
@@ -471,7 +472,7 @@ def test_upload_reports_every_place_version(monkeypatch, isolatedCwd):
         calls.append(url)
         return FakeUploadResponse(200, {"versionNumber": 100 + len(calls)})
 
-    monkeypatch.setattr(operations.requests, "post", fakePost)
+    monkeypatch.setattr(requests, "post", fakePost)
 
     record = operations._uploadToTargets(
         env="prod",
@@ -498,7 +499,7 @@ def test_one_failed_place_does_not_stop_the_others(monkeypatch, isolatedCwd):
             return FakeUploadResponse(500, text="boom")
         return FakeUploadResponse(200, {"versionNumber": 7})
 
-    monkeypatch.setattr(operations.requests, "post", fakePost)
+    monkeypatch.setattr(requests, "post", fakePost)
 
     with pytest.raises(SGFLError) as excinfo:
         operations._uploadToTargets(
