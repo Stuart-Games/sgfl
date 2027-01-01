@@ -11,11 +11,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.9", "3.13"]
         include:
-          # Stuart runs sgfl on Windows: process trees, Ctrl+Break and the launch lock
-          # all take Windows-only paths that only a Windows runner exercises for real.
+          # setup-python has a 3.9 build for Ubuntu 24.04, but none for 26.04.
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          # Exercise Windows process trees, Ctrl+Break and the Studio launch lock.
           - os: windows-latest
             python-version: "3.13"
     steps:
